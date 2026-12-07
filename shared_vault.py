@@ -1,4 +1,4 @@
-"""One Password Manager CLI session per Hermes root."""
+"""Bitwarden Password Manager with Hermes-scoped enrollment credentials."""
 from __future__ import annotations
 
 import base64
@@ -37,6 +37,18 @@ REVISION = re.compile(r"[0-9a-f]{32}")
 PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 SESSION_KEY = re.compile(rb"[A-Za-z0-9+/=_-]{16,4096}")
 MAX_CLI_OUTPUT = 32 * 1024 * 1024
+CLIENT_ID = "HERMES_SHARED_BITWARDEN_CLIENT_ID"
+CLIENT_SECRET = "HERMES_SHARED_BITWARDEN_CLIENT_SECRET"
+MASTER_PASSWORD = "HERMES_SHARED_BITWARDEN_MASTER_PASSWORD"
+
+
+def hermes_credential(name: str) -> str | None:
+    from agent.secret_scope import UnscopedSecretError, get_secret
+
+    try:
+        return get_secret(name)
+    except UnscopedSecretError:
+        raise VaultError("Hermes could not resolve this profile’s Bitwarden credentials.") from None
 
 
 def origin(value: str) -> str:
@@ -145,8 +157,10 @@ def text_field(value: str, label: str, limit: int = 256) -> str:
 
 
 class Vault:
-    def __init__(self, root: Path, binary: str | None = None, *, profile: str | None = "default"):
+    def __init__(self, root: Path, binary: str | None = None, *, profile: str | None = "default",
+                 credential=hermes_credential):
         self.profile = profile
+        self.credential = credential
         self.directory = Path(root) / "hermes-shared-bitwarden"
         self.binary = binary or shutil.which("bw")
         self.pointer = self.directory / "active"
@@ -214,21 +228,50 @@ class Vault:
         except (UnicodeError, ValueError):
             raise VaultError("Bitwarden returned an invalid response.") from None
 
-    def session(self, folder: Path) -> bytes:
-        key = read_private(folder / "session", 4096).strip()
+    def secret(self, name: str, description: str, maximum: int) -> str:
+        value = self.credential(name)
+        if not isinstance(value, str) or not value or len(value) > maximum or "\x00" in value:
+            raise VaultError(f"Set {description} in Hermes credentials for this profile.")
+        return value
+
+    def unlock(self, folder: Path, master_password: str | None = None) -> bytes:
+        if master_password is None:
+            master_password = self.secret(MASTER_PASSWORD, "the dedicated Bitwarden master password", 1024)
+        key = self.native(folder, "unlock", "--raw", "--passwordenv", "HERMES_BW_ENROLL_PASSWORD",
+                          extra={"HERMES_BW_ENROLL_PASSWORD": master_password},
+                          error="Bitwarden could not unlock this account. Check its master password in Hermes.").strip()
         if not SESSION_KEY.fullmatch(key):
-            raise VaultError("Renew the Hermes Bitwarden session.")
+            raise VaultError("Bitwarden did not issue a usable session key.")
         return key
 
-    def current(self, expected: str | None = None):
+    def current(self, expected: str | None = None) -> Path:
         revision = self.active()
         if expected is not None and expected != revision:
             raise VaultError("The connection changed. Refresh status and try again.")
         if revision is None:
-            raise VaultError("Enroll a dedicated Hermes Bitwarden account first.")
+            raise VaultError("Connect a dedicated Hermes Bitwarden account first.")
         folder = self.generations / revision
         private_dir(folder)
-        return folder, self.session(folder)
+        return folder
+
+    def identity(self, folder: Path, key: bytes) -> dict:
+        status = self.read_json(folder, "status", session=key)
+        if (status.get("status") != "unlocked" or not isinstance(status.get("userId"), str)
+                or not isinstance(status.get("userEmail"), str)):
+            raise VaultError("Bitwarden could not verify the dedicated account.")
+        return {
+            "server": server_url(status.get("serverUrl") or "https://vault.bitwarden.com"),
+            "email": status["userEmail"],
+            "account_id": status["userId"],
+        }
+
+    def verified_session(self, folder: Path, *, expected: dict | None = None) -> bytes:
+        stored = expected if expected is not None else json.loads(read_private(folder / "connection.json", 8192))
+        key = self.unlock(folder)
+        identity = self.identity(folder, key)
+        if (identity["server"], identity["account_id"]) != (stored["server"], stored["account_id"]):
+            raise VaultError("The unlocked account differs from the configured Bitwarden account.")
+        return key
 
     def access(self, folder: Path) -> dict:
         try:
@@ -245,7 +288,7 @@ class Vault:
             raise VaultError("This profile cannot use the shared vault. Check Hermes Bitwarden access settings.")
         return policy
 
-    def snapshot(self, revision: str) -> dict:
+    def snapshot(self, revision: str, session: bytes | None = None) -> dict:
         path = self.generations / revision
         private_dir(path)
         stored = json.loads(read_private(path / "connection.json", 8192))
@@ -253,13 +296,8 @@ class Vault:
                  "server": stored["server"], "email": stored["email"], "organizations": [],
                  "ready": False, "access": self.access(path)}
         try:
-            session = self.session(path)
-            actual = self.read_json(path, "status", session=session)
-            if (actual.get("status") != "unlocked" or
-                    (actual.get("serverUrl") or "https://vault.bitwarden.com").rstrip("/") != stored["server"] or
-                    actual.get("userId") != stored["account_id"]):
-                state["notice"] = "The dedicated account needs to be reconnected."
-                return state
+            if session is None:
+                session = self.verified_session(path, expected=stored)
             orgs = self.read_json(path, "list", "organizations", session=session)
             organizations = {
                 row["id"]: {
@@ -281,7 +319,9 @@ class Vault:
                         )
             state["organizations"] = list(organizations.values())
             state["ready"] = True
-        except (VaultError, OSError, ValueError, TypeError, AttributeError, KeyError):
+        except VaultError as exc:
+            state["notice"] = str(exc)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
             state["notice"] = "The vault could not be verified. Check the gateway CLI and reconnect if needed."
         return state
 
@@ -293,20 +333,17 @@ class Vault:
                         "cli_available": bool(self.binary), "organizations": []}
             return self.snapshot(revision)
 
-    def enroll(self, *, server: str, client_id: str, client_secret: str,
-               master_password: str, revision: str | None) -> dict:
+    def enroll(self, *, server: str, revision: str | None) -> dict:
         server = server_url(server)
-        client_id = text_field(client_id, "personal API client ID")
-        if not client_id.startswith("user."):
-            raise VaultError("Use the personal API key of the dedicated Hermes account.")
-        if not isinstance(client_secret, str) or not 1 <= len(client_secret) <= 512 or "\x00" in client_secret:
-            raise VaultError("Enter the personal API client secret.")
-        if not isinstance(master_password, str) or not 1 <= len(master_password) <= 1024 or "\x00" in master_password:
-            raise VaultError("Enter the dedicated account's master password.")
         with self.locked():
             old = self.active()
             if old != revision:
                 raise VaultError("The connection changed. Refresh status before replacing it.")
+            client_id = self.secret(CLIENT_ID, "the Bitwarden personal API client ID", 256)
+            if not client_id.startswith("user."):
+                raise VaultError("Use the personal API key of the dedicated Hermes account.")
+            client_secret = self.secret(CLIENT_SECRET, "the Bitwarden personal API client secret", 512)
+            master_password = self.secret(MASTER_PASSWORD, "the dedicated Bitwarden master password", 1024)
             new = secrets.token_hex(16)
             path = self.generations / new
             private_dir(path)
@@ -314,34 +351,24 @@ class Vault:
                 self.native(path, "config", "server", server, error="Bitwarden could not configure this server.")
                 self.native(path, "login", "--apikey", extra={"BW_CLIENTID": client_id, "BW_CLIENTSECRET": client_secret},
                             error="Bitwarden refused the API sign-in. Check the server and personal API key.")
-                key = self.native(path, "unlock", "--raw", "--passwordenv", "HERMES_BW_ENROLL_PASSWORD",
-                                  extra={"HERMES_BW_ENROLL_PASSWORD": master_password},
-                                  error="Bitwarden could not unlock this account. Check its master password.").strip()
-                if not SESSION_KEY.fullmatch(key):
-                    raise VaultError("Bitwarden did not issue a usable session key.")
-                actual = self.read_json(path, "status", session=key)
-                account_email = actual.get("userEmail")
-                account_id = actual.get("userId")
-                if (actual.get("status") != "unlocked" or not isinstance(account_email, str) or
-                        not isinstance(account_id, str) or
-                        (actual.get("serverUrl") or "https://vault.bitwarden.com").rstrip("/") != server):
-                    raise VaultError("Bitwarden could not verify the enrolled account.")
+                key = self.unlock(path, master_password)
+                identity = self.identity(path, key)
+                if identity["server"] != server:
+                    raise VaultError("Bitwarden could not verify the configured server.")
                 self.native(path, "sync", session=key, error="Bitwarden could not sync the dedicated account.")
-                write_private(path / "connection.json", json.dumps({"server": server, "email": account_email,
-                                                                    "account_id": account_id}).encode())
-                write_private(path / "session", key)
+                write_private(path / "connection.json", json.dumps(identity).encode())
                 policy = access_defaults("dedicated", secrets.token_hex(16))
                 if old:
                     previous = self.generations / old
                     prior_account = json.loads(read_private(previous / "connection.json", 8192))
                     prior_policy = self.access(previous)
-                    if (prior_account["server"], prior_account["account_id"]) == (server, account_id):
+                    if (prior_account["server"], prior_account["account_id"]) == (server, identity["account_id"]):
                         policy = prior_policy
                     else:
                         policy = access_defaults("disabled", secrets.token_hex(16))
                         policy.update(profile_mode=prior_policy["profile_mode"], profiles=prior_policy["profiles"])
                 write_private(path / "access.json", json.dumps(policy).encode())
-                result = self.snapshot(new)
+                result = self.snapshot(new, key)
                 if not result["ready"]:
                     raise VaultError("Bitwarden could not verify the dedicated account and its organizations.")
                 write_private(self.pointer, new.encode())
@@ -354,9 +381,10 @@ class Vault:
 
     def sync(self, expected: str):
         with self.locked():
-            folder, key = self.current(expected)
+            folder = self.current(expected)
+            key = self.verified_session(folder)
             self.native(folder, "sync", session=key, error="Bitwarden could not refresh the shared vault.")
-            return self.snapshot(folder.name)
+            return self.snapshot(folder.name, key)
 
     def update_access(self, expected: str, access_revision: str | None, settings: dict, profile_names: list[str]):
         with self.locked():
@@ -420,8 +448,9 @@ class Vault:
     def list_logins(self, url: str):
         site = origin(url)
         with self.locked():
-            folder, key = self.current()
+            folder = self.current()
             policy = self.authorize(folder)
+            key = self.verified_session(folder)
             self.native(folder, "sync", session=key, error="Bitwarden could not refresh the shared vault.")
             items = self.read_json(folder, "list", "items", session=key)
             return [project(item, policy) for item in items if allows_item(policy, item) and matches_origin(item, site)]
@@ -431,8 +460,9 @@ class Vault:
         name = text_field(name, "login name")
         username = text_field(username, "username")
         with self.locked():
-            folder, key = self.current()
+            folder = self.current()
             policy = self.authorize(folder)
+            key = self.verified_session(folder)
             self.native(folder, "sync", session=key, error="Bitwarden could not refresh the shared vault.")
             items = self.read_json(folder, "list", "items", session=key)
             if any(allows_item(policy, item) and matches_origin(item, site)
@@ -462,8 +492,9 @@ class Vault:
         item_id = identifier(item_id)
         name = text_field(name, "login name")
         with self.locked():
-            folder, key = self.current()
+            folder = self.current()
             policy = self.authorize(folder)
+            key = self.verified_session(folder)
             self.native(folder, "sync", session=key, error="Bitwarden could not refresh the shared vault.")
             item = self.read_json(folder, "get", "item", item_id, session=key)
             if item.get("id") != item_id or not allows_item(policy, item, write=True):
@@ -521,6 +552,17 @@ def profile_at(root: Path, home: Path) -> str | None:
     if home.parent == root / "profiles" and PROFILE_NAME.fullmatch(home.name) and home.name != "default":
         return home.name
     return None
+
+
+def available_profiles(root: Path, is_live) -> list[str]:
+    try:
+        homes = sorted((root / "profiles").iterdir())
+    except (FileNotFoundError, PermissionError):
+        return ["default"]
+    return ["default", *(
+        home.name for home in homes
+        if not home.is_symlink() and profile_at(root, home) == home.name and is_live(home)
+    )]
 
 
 def shared_vault() -> Vault:

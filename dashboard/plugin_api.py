@@ -30,9 +30,10 @@ def reply(data, status=200):
 
 
 def profile_names():
-    from hermes_cli.profiles import list_profile_names
+    from hermes_constants import get_default_hermes_root, get_hermes_home, named_profile_is_live
 
-    return list_profile_names()
+    root = get_default_hermes_root(home=get_hermes_home()).resolve()
+    return service.available_profiles(root, named_profile_is_live)
 
 
 async def account(method, *args, **kwargs):
@@ -82,7 +83,7 @@ async def status():
 
 @router.post("/enroll")
 async def enroll(request: Request):
-    value = await form(request, {"server", "client_id", "client_secret", "master_password", "revision"})
+    value = await form(request, {"server", "revision"})
     if value is None:
         return reply({"ok": False, "error": "The enrollment form is invalid."}, 400)
     return await account("enroll", **value)

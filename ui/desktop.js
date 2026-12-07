@@ -6,7 +6,10 @@ export default {
       method: body === undefined ? "GET" : "POST",
       ...(body === undefined ? {} : { body }),
       timeoutMs: 90000,
-    }), { epoch: SDK.gatewayActivationEpoch });
+    }), {
+      epoch: SDK.gatewayActivationEpoch,
+      credentialsHint: "Set the three Bitwarden credential fields in this plugin’s Hermes settings before connecting.",
+    });
 
     const page = {
       id: "settings", title: "Hermes Bitwarden", icon: "key", render: () => React.createElement(Settings),

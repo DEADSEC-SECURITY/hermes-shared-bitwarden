@@ -51,8 +51,10 @@ def main():
     assert os.environ.get("BW_SESSION") == KEY
     assert not any(key in os.environ for key in ("BW_CLIENTID", "BW_CLIENTSECRET", "HERMES_BW_ENROLL_PASSWORD"))
     if args == ["status"]:
+        account_override = folder / "fake-account"
         output = {"status": "unlocked", "serverUrl": config.read_text(),
-                  "userEmail": "hermes@example.test", "userId": ACCOUNT}
+                  "userEmail": "hermes@example.test",
+                  "userId": account_override.read_text() if account_override.exists() else ACCOUNT}
     elif args == ["sync"]:
         return
     elif args == ["list", "organizations"]:
