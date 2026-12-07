@@ -10,6 +10,8 @@ function makeSettings(React, kit, request, options = {}) {
   const fieldStyle = { display: "grid", gap: 6 };
   const row = { display: "grid", gap: 6, overflowWrap: "anywhere", margin: 0 };
 
+  const AccessSettings = makeAccessSettings(h, useState, Button, Card, CardContent, stack, fieldStyle);
+
   return function Settings() {
     const [account, setAccount] = useState(null);
     const [editing, setEditing] = useState(false);
@@ -168,17 +170,12 @@ function makeSettings(React, kit, request, options = {}) {
             ),
           ),
       )),
-      account?.configured && h(Card, null, h(CardContent, { style: { ...stack, padding: 18 } },
-        h("h2", { style: { fontSize: 18, fontWeight: 650, margin: 0 } }, "Shared organizations"),
-        h("p", { style: { margin: 0 } }, "Share selected logins with this account through a Bitwarden collection."),
-        account.organizations.length
-          ? h("ul", { style: { margin: 0, paddingInlineStart: 20 } },
-              account.organizations.map((org) => h("li", { key: org.id }, org.name,
-                org.collections?.length > 0 && h("ul", { style: { paddingInlineStart: 20 } },
-                  org.collections.map((collection) => h("li", { key: collection.id }, collection.name))),
-              )))
-          : h("p", { style: { margin: 0 } }, account.ready ? "This account has no shared organizations yet." : "Connect to verify organization access."),
-      )),
+      account?.configured && account.access && h(AccessSettings, {
+        key: account.revision + ":" + account.access.revision,
+        account,
+        disabled: disabled || !secure,
+        onSave: (body) => run("/access", body, "Saving vault access", "Vault access saved."),
+      }),
     );
   };
 }

@@ -14,7 +14,7 @@ diff --git a/agent/vault_backends/bitwarden.py b/agent/vault_backends/bitwarden.
      def _bw(self) -> Path:
          from hermes_cli.profiles_run_elsewhere import run_elsewhere_refusal
          if (refused := run_elsewhere_refusal()) is not None:  # that backend writes the binary_path named here
-@@ -50,15 +56,29 @@
+@@ -50,15 +56,31 @@
  
      def _env(self, session_token: Optional[str]) -> dict[str, str]:
          env = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
@@ -23,6 +23,8 @@ diff --git a/agent/vault_backends/bitwarden.py b/agent/vault_backends/bitwarden.
 +            env.update(build_minimal_provider_env(
 +                os.environ, allow_env=("NODE_EXTRA_CA_CERTS",)
 +            ))
++            from hermes_constants import get_hermes_home
++            env["HERMES_BITWARDEN_PROFILE_HOME"] = str(get_hermes_home())
          env["NO_COLOR"] = "1"
          if session_token:
              env["BW_SESSION"] = session_token
@@ -41,11 +43,11 @@ diff --git a/agent/vault_backends/bitwarden.py b/agent/vault_backends/bitwarden.
  
      def unlock(self, master_password: str) -> None:
 +        if self.managed_cli_session:
-+            raise RuntimeError("Reconnect the dedicated account in Hermes Bitwarden settings.")
++            raise RuntimeError("Check the connection and profile access in Hermes Bitwarden settings.")
          # bw refuses a piped password ("Master password is required"); its non-interactive contract is
          # --passwordenv: the variable exists only in the child's environment, never in argv or ours.
          generation = _unlock.begin_unlock(self.name)
-@@ -75,12 +95,15 @@
+@@ -75,12 +97,15 @@
              raise RuntimeError("Bitwarden was locked while unlocking; try again")
  
      def _run(self, *args: str) -> str:
@@ -72,7 +74,7 @@ diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
          return json.dumps({"success": True, "backend": backend.name, "already_unlocked": True})
 +    if getattr(backend, "managed_cli_session", False):
 +        return json.dumps({"success": False, "error_type": "managed_vault_disconnected",
-+                           "error": "Reconnect the dedicated account in Hermes Bitwarden settings."})
++                           "error": "Check the connection and profile access in Hermes Bitwarden settings."})
      if not can_prompt_here():
          return json.dumps({"success": False, "error_type": "unlock_unavailable",
                             "error": (f"{backend.display_name} is locked and this session cannot prompt for the "

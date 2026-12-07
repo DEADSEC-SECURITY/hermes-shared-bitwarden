@@ -11,6 +11,13 @@ ITEM = "b7cd5a00-efb8-485c-ad87-3b3893accfe1"
 OTHER = "b7cd5a00-efb8-485c-ad87-3b3893accfe2"
 ORG = "b7cd5a00-efb8-485c-ad87-3b3893accfe3"
 COLLECTION = "b7cd5a00-efb8-485c-ad87-3b3893accfe4"
+READ_ONLY = "b7cd5a00-efb8-485c-ad87-3b3893accfe5"
+DENIED = "b7cd5a00-efb8-485c-ad87-3b3893accfe6"
+SHARED_EDIT = "b7cd5a00-efb8-485c-ad87-3b3893accfe7"
+ORG_OTHER = "b7cd5a00-efb8-485c-ad87-3b3893accfe8"
+COLLECTION_OTHER = "b7cd5a00-efb8-485c-ad87-3b3893accfe9"
+ORG_OTHER_ITEM = "b7cd5a00-efb8-485c-ad87-3b3893accfea"
+PERSONAL = "b7cd5a00-efb8-485c-ad87-3b3893accfeb"
 KEY = "offline-session-looks-like-cli-base64"
 PASSWORD = "offline-fixture-password"
 CLIENT_ID = "user.offline-fixture"
@@ -26,6 +33,7 @@ def main():
     config = folder / "fake-server"
     saved = folder / "fake-items"
     fixture = {"id": ITEM, "name": "Shared sample", "type": 1, "organizationId": ORG,
+               "collectionIds": [COLLECTION],
                "login": {"password": PASSWORD, "totp": "offline-seed", "username": "tester",
                          "uris": [{"uri": "https://site.example/login", "match": 0}]}}
     if args[:2] == ["config", "server"]:
@@ -48,13 +56,24 @@ def main():
     elif args == ["sync"]:
         return
     elif args == ["list", "organizations"]:
-        output = [{"id": ORG, "name": "Sample organization", "private": "omit"}]
+        output = [{"id": ORG, "name": "Sample organization", "private": "omit"},
+                  {"id": ORG_OTHER, "name": "Second organization"}]
     elif args == ["list", "collections"]:
-        output = [{"id": COLLECTION, "name": "Sample collection", "organizationId": ORG}]
+        output = [
+            {"id": COLLECTION, "name": "Sample collection", "organizationId": ORG},
+            {"id": READ_ONLY, "name": "Read-only collection", "organizationId": ORG, "readOnly": True},
+            {"id": COLLECTION_OTHER, "name": "Different organization collection", "organizationId": ORG_OTHER},
+        ]
     elif args == ["get", "template", "item"]:
         output = {"type": 1}
     else:
-        items = json.loads(saved.read_text()) if saved.exists() else [fixture]
+        items = json.loads(saved.read_text()) if saved.exists() else [
+            fixture,
+            {**fixture, "id": DENIED, "collectionIds": [READ_ONLY]},
+            {**fixture, "id": SHARED_EDIT, "collectionIds": [COLLECTION, READ_ONLY]},
+            {**fixture, "id": ORG_OTHER_ITEM, "organizationId": ORG_OTHER, "collectionIds": [COLLECTION_OTHER]},
+            {**fixture, "id": PERSONAL, "organizationId": None, "collectionIds": []},
+        ]
         if args == ["list", "items"]:
             output = items
         elif args[:2] in (["get", "item"], ["get", "password"], ["get", "totp"]):

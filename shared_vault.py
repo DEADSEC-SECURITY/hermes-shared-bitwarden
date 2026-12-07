@@ -34,6 +34,7 @@ ENV_KEYS = (
     "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
 )
 REVISION = re.compile(r"[0-9a-f]{32}")
+PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 SESSION_KEY = re.compile(rb"[A-Za-z0-9+/=_-]{16,4096}")
 MAX_CLI_OUTPUT = 32 * 1024 * 1024
 
@@ -114,6 +115,29 @@ def identifier(value: str) -> str:
         raise VaultError("Enter a valid Bitwarden item ID.") from None
 
 
+def access_defaults(scope: str, revision: str | None = None) -> dict:
+    return {"revision": revision, "profile_mode": "all", "profiles": [],
+            "vault_scope": scope, "organization_id": None, "collection_ids": [],
+            "write_collection_id": None, "include_dedicated": False}
+
+
+def allows_item(policy: dict, item: dict, *, write: bool = False) -> bool:
+    if not isinstance(item, dict) or item.get("type") != 1 or not isinstance(item.get("login"), dict):
+        return False
+    scope = policy["vault_scope"]
+    if scope == "all":
+        return True
+    if not item.get("organizationId"):
+        return scope == "dedicated" or (scope == "organization" and policy["include_dedicated"])
+    if scope != "organization" or item.get("organizationId") != policy["organization_id"]:
+        return False
+    assigned = item.get("collectionIds")
+    if not isinstance(assigned, list) or not assigned:
+        return False
+    selected = policy["collection_ids"]
+    return all(cid in selected for cid in assigned) if write else any(cid in selected for cid in assigned)
+
+
 def text_field(value: str, label: str, limit: int = 256) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > limit or any(ord(c) < 32 for c in value):
         raise VaultError(f"Enter a valid {label}.")
@@ -121,7 +145,8 @@ def text_field(value: str, label: str, limit: int = 256) -> str:
 
 
 class Vault:
-    def __init__(self, root: Path, binary: str | None = None):
+    def __init__(self, root: Path, binary: str | None = None, *, profile: str | None = "default"):
+        self.profile = profile
         self.directory = Path(root) / "hermes-shared-bitwarden"
         self.binary = binary or shutil.which("bw")
         self.pointer = self.directory / "active"
@@ -205,12 +230,28 @@ class Vault:
         private_dir(folder)
         return folder, self.session(folder)
 
+    def access(self, folder: Path) -> dict:
+        try:
+            return json.loads(read_private(folder / "access.json", 32 * 1024))
+        except FileNotFoundError:
+            # Preserve access on v0.1.0 connections until the operator saves a selection.
+            return access_defaults("all")
+
+    def authorize(self, folder: Path) -> dict:
+        policy = self.access(folder)
+        mode = policy["profile_mode"]
+        allowed = mode == "all" or (mode == "selected" and self.profile in policy["profiles"])
+        if not allowed or policy["vault_scope"] == "disabled":
+            raise VaultError("This profile cannot use the shared vault. Check Hermes Bitwarden access settings.")
+        return policy
+
     def snapshot(self, revision: str) -> dict:
         path = self.generations / revision
         private_dir(path)
         stored = json.loads(read_private(path / "connection.json", 8192))
         state = {"configured": True, "revision": revision, "cli_available": bool(self.binary),
-                 "server": stored["server"], "email": stored["email"], "organizations": [], "ready": False}
+                 "server": stored["server"], "email": stored["email"], "organizations": [],
+                 "ready": False, "access": self.access(path)}
         try:
             session = self.session(path)
             actual = self.read_json(path, "status", session=session)
@@ -235,7 +276,8 @@ class Vault:
                     org = organizations.get(row.get("organizationId"))
                     if org:
                         org["collections"].append(
-                            {"id": row["id"], "name": str(row.get("name") or "Collection")[:256]}
+                            {"id": row["id"], "name": str(row.get("name") or "Collection")[:256],
+                             "read_only": row.get("readOnly") is True}
                         )
             state["organizations"] = list(organizations.values())
             state["ready"] = True
@@ -288,6 +330,17 @@ class Vault:
                 write_private(path / "connection.json", json.dumps({"server": server, "email": account_email,
                                                                     "account_id": account_id}).encode())
                 write_private(path / "session", key)
+                policy = access_defaults("dedicated", secrets.token_hex(16))
+                if old:
+                    previous = self.generations / old
+                    prior_account = json.loads(read_private(previous / "connection.json", 8192))
+                    prior_policy = self.access(previous)
+                    if (prior_account["server"], prior_account["account_id"]) == (server, account_id):
+                        policy = prior_policy
+                    else:
+                        policy = access_defaults("disabled", secrets.token_hex(16))
+                        policy.update(profile_mode=prior_policy["profile_mode"], profiles=prior_policy["profiles"])
+                write_private(path / "access.json", json.dumps(policy).encode())
                 result = self.snapshot(new)
                 if not result["ready"]:
                     raise VaultError("Bitwarden could not verify the dedicated account and its organizations.")
@@ -304,6 +357,52 @@ class Vault:
             folder, key = self.current(expected)
             self.native(folder, "sync", session=key, error="Bitwarden could not refresh the shared vault.")
             return self.snapshot(folder.name)
+
+    def update_access(self, expected: str, access_revision: str | None, settings: dict, profile_names: list[str]):
+        with self.locked():
+            if not isinstance(expected, str) or not REVISION.fullmatch(expected) or self.active() != expected:
+                raise VaultError("The connection changed. Refresh before saving access.")
+            folder = self.generations / expected
+            private_dir(folder)
+            previous = self.access(folder)
+            if previous["revision"] != access_revision:
+                raise VaultError("Access was updated elsewhere. Refresh before saving.")
+            snapshot = self.snapshot(expected)
+
+            profile_mode, profiles = settings["profile_mode"], settings["profiles"]
+            if (profile_mode not in ("all", "selected") or not isinstance(profiles, list)
+                    or any(not isinstance(name, str) or name not in profile_names for name in profiles)
+                    or (profile_mode == "all" and profiles)):
+                raise VaultError("Choose profiles from this Hermes gateway.")
+            scope = settings["vault_scope"]
+            org_id, collections = settings["organization_id"], settings["collection_ids"]
+            write_id = settings["write_collection_id"]
+            include_dedicated = settings["include_dedicated"]
+            if not isinstance(include_dedicated, bool):
+                raise VaultError("Choose whether to include the dedicated account’s own vault.")
+            if scope == "organization":
+                organization = next((org for org in snapshot["organizations"] if org["id"] == org_id), None)
+                if not organization:
+                    raise VaultError("Choose an organization available to the dedicated account.")
+                available = {entry["id"]: entry for entry in organization["collections"]}
+                if (not isinstance(collections, list) or not collections
+                        or any(not isinstance(cid, str) or cid not in available for cid in collections)):
+                    raise VaultError("Choose one or more collections from that organization.")
+                if write_id == "dedicated":
+                    if not include_dedicated:
+                        raise VaultError("Include the dedicated account’s own vault before creating logins there.")
+                elif write_id is not None and (write_id not in collections or available[write_id]["read_only"]):
+                    raise VaultError("Choose an editable collection that Hermes can access.")
+            elif (scope not in ("all", "dedicated", "disabled") or org_id is not None
+                  or collections != [] or write_id is not None or include_dedicated):
+                raise VaultError("Choose a vault scope.")
+            policy = {"revision": secrets.token_hex(16), "profile_mode": profile_mode,
+                      "profiles": sorted(set(profiles)), "vault_scope": scope,
+                      "organization_id": org_id, "collection_ids": sorted(set(collections)),
+                      "write_collection_id": write_id, "include_dedicated": include_dedicated}
+            write_private(folder / "access.json", json.dumps(policy).encode())
+            snapshot["access"] = policy
+            return snapshot
 
     def disconnect(self, expected: str):
         with self.locked():
@@ -322,9 +421,10 @@ class Vault:
         site = origin(url)
         with self.locked():
             folder, key = self.current()
+            policy = self.authorize(folder)
             self.native(folder, "sync", session=key, error="Bitwarden could not refresh the shared vault.")
             items = self.read_json(folder, "list", "items", session=key)
-        return [project(item) for item in items if matches_origin(item, site)]
+            return [project(item, policy) for item in items if allows_item(policy, item) and matches_origin(item, site)]
 
     def save_login(self, url: str, name: str, username: str):
         site = origin(url)
@@ -332,32 +432,46 @@ class Vault:
         username = text_field(username, "username")
         with self.locked():
             folder, key = self.current()
+            policy = self.authorize(folder)
             self.native(folder, "sync", session=key, error="Bitwarden could not refresh the shared vault.")
             items = self.read_json(folder, "list", "items", session=key)
-            if any(matches_origin(item, site) and str(item["login"].get("username") or "").casefold() == username.casefold()
-                   for item in items):
-                raise VaultError("This account already has a login for that exact site and username.")
+            if any(allows_item(policy, item) and matches_origin(item, site)
+                   and str(item["login"].get("username") or "").casefold() == username.casefold() for item in items):
+                raise VaultError("The allowed vault already has a login for that exact site and username.")
+            organization_id = None
+            collection_ids = []
+            if policy["vault_scope"] == "organization":
+                if not policy["write_collection_id"]:
+                    raise VaultError("Choose a destination collection in Hermes Bitwarden settings to create logins.")
+                if policy["write_collection_id"] != "dedicated":
+                    organization_id = policy["organization_id"]
+                    collection_ids = [policy["write_collection_id"]]
             item = self.read_json(folder, "get", "template", "item", session=key)
+            item.update({"organizationId": organization_id, "collectionIds": collection_ids})
             item.update({"type": 1, "name": name, "login": {"username": username,
                          "password": generate_password(),
                          "uris": [{"uri": site, "match": 3}, {"uri": f"^{re.escape(site)}(?:[/?#]|$)", "match": 4}]}})
             saved = self.read_json(folder, "create", "item", session=key, stdin=encode(item),
                                    error="Bitwarden could not confirm creation. Sync before retrying.")
-            return project(saved)
+            if ((saved.get("organizationId") or None) != organization_id
+                    or (saved.get("collectionIds") or []) != collection_ids):
+                raise VaultError("Bitwarden returned an unexpected destination. Check the vault before retrying.")
+            return project(saved, policy)
 
     def rename_login(self, item_id: str, name: str):
         item_id = identifier(item_id)
         name = text_field(name, "login name")
         with self.locked():
             folder, key = self.current()
+            policy = self.authorize(folder)
             self.native(folder, "sync", session=key, error="Bitwarden could not refresh the shared vault.")
             item = self.read_json(folder, "get", "item", item_id, session=key)
-            if item.get("id") != item_id or item.get("type") != 1:
-                raise VaultError("The item is not a login.")
+            if item.get("id") != item_id or not allows_item(policy, item, write=True):
+                raise VaultError("The login is outside this profile's allowed vault scope for edits.")
             item["name"] = name
             saved = self.read_json(folder, "edit", "item", item_id, session=key, stdin=encode(item),
                                    error="Bitwarden could not confirm the edit. Check item permissions and sync.")
-            return project(saved)
+            return project(saved, policy)
 
 
 def matches_origin(item: dict, site: str) -> bool:
@@ -379,10 +493,13 @@ def matches_origin(item: dict, site: str) -> bool:
     return False
 
 
-def project(item: dict) -> dict:
+def project(item: dict, policy: dict) -> dict:
+    collection_ids = item.get("collectionIds") or []
+    if policy["vault_scope"] == "organization":
+        collection_ids = [cid for cid in collection_ids if cid in policy["collection_ids"]]
     return {"id": identifier(item.get("id")), "name": str(item.get("name") or "")[:256],
             "username": str((item.get("login") or {}).get("username") or "")[:256],
-            "organization_id": item.get("organizationId")}
+            "organization_id": item.get("organizationId"), "collection_ids": collection_ids}
 
 
 def generate_password() -> str:
@@ -397,7 +514,21 @@ def encode(item: dict) -> bytes:
     return base64.b64encode(json.dumps(item).encode()) + b"\n"
 
 
-def shared_vault() -> Vault:
-    from hermes_constants import get_default_hermes_root, get_hermes_home
+def profile_at(root: Path, home: Path) -> str | None:
+    home = home.resolve()
+    if home == root:
+        return "default"
+    if home.parent == root / "profiles" and PROFILE_NAME.fullmatch(home.name) and home.name != "default":
+        return home.name
+    return None
 
-    return Vault(get_default_hermes_root(home=get_hermes_home()))
+
+def shared_vault() -> Vault:
+    from hermes_constants import get_default_hermes_root, get_hermes_home, named_profile_is_live
+
+    home = get_hermes_home().resolve()
+    root = get_default_hermes_root(home=home).resolve()
+    profile = profile_at(root, home)
+    if profile not in (None, "default") and not named_profile_is_live(home):
+        profile = None
+    return Vault(root, profile=profile)
