@@ -29,9 +29,20 @@ def reply(data, status=200):
     return JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
 
+def profile_names():
+    from hermes_cli.profiles import list_profile_names
+
+    return list_profile_names()
+
+
 async def account(method, *args, **kwargs):
     def run():
-        return getattr(service.shared_vault(), method)(*args, **kwargs)
+        names = profile_names()
+        if method == "update_access":
+            kwargs["profile_names"] = names
+        value = getattr(service.shared_vault(), method)(*args, **kwargs)
+        value["profiles"] = names
+        return value
 
     try:
         data = await run_in_threadpool(run)
@@ -57,9 +68,10 @@ async def form(request: Request, fields: set[str]) -> dict | None:
         return None
     if not isinstance(value, dict) or set(value) != fields:
         return None
-    revision = value.get("revision")
-    if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{32}", revision)):
-        return None
+    for key in ("revision", "access_revision"):
+        revision = value.get(key)
+        if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{32}", revision)):
+            return None
     return value
 
 
@@ -90,3 +102,15 @@ async def disconnect(request: Request):
     if not value or value["revision"] is None:
         return reply({"ok": False, "error": "Refresh the enrolled connection first."}, 400)
     return await account("disconnect", value["revision"])
+
+
+
+@router.post("/access")
+async def update_access(request: Request):
+    value = await form(request, {"revision", "access_revision", "profile_mode", "profiles", "vault_scope",
+                                 "organization_id", "collection_ids", "write_collection_id", "include_dedicated"})
+    if value is None or value["revision"] is None:
+        return reply({"ok": False, "error": "Refresh the connection before saving access."}, 400)
+    revision = value.pop("revision")
+    access_revision = value.pop("access_revision")
+    return await account("update_access", revision, access_revision, value)
