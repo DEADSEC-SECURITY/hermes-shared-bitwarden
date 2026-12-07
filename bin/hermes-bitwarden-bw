@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Narrow gateway command interface for the built-in Browser Vault provider."""
+import json
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from shared_vault import Vault, VaultError, identifier  # noqa: E402
+
+
+def metadata(item):
+    login = item.get("login")
+    if item.get("type") != 1 or not isinstance(login, dict):
+        return None
+    return {
+        "id": identifier(item.get("id")),
+        "type": 1,
+        "name": item.get("name"),
+        "creationDate": item.get("creationDate"),
+        "login": {
+            "username": login.get("username"),
+            "uris": [{"uri": uri.get("uri"), "match": uri.get("match")}
+                     for uri in login.get("uris") or [] if isinstance(uri, dict)],
+        },
+    }
+
+
+def execute(vault, args):
+    with vault.locked():
+        if args == ["status"]:
+            if vault.active() is None:
+                return b'{"status":"unauthenticated"}'
+            folder, key = vault.current()
+            state = vault.read_json(folder, "status", session=key, timeout=15)
+            return json.dumps({"status": state["status"]}).encode()
+
+        folder, key = vault.current()
+        if args == ["list", "items"]:
+            vault.native(folder, "sync", session=key, timeout=12)
+            items = vault.read_json(folder, "list", "items", session=key, timeout=8)
+            projected = [metadata(item) for item in items if isinstance(item, dict)]
+            return json.dumps([item for item in projected if item is not None]).encode()
+        if len(args) == 3 and args[0] == "get" and args[1] in ("password", "totp"):
+            return vault.native(folder, *args[:2], identifier(args[2]), session=key, timeout=18)
+    raise VaultError("Unsupported Browser Vault command.")
+
+
+def main():
+    # The adapter is installed below the default Hermes root, including for named profiles.
+    if ROOT.parent.name != "plugins":
+        sys.stderr.write("Install the adapter under the Hermes root plugins directory.\n")
+        return 1
+    args = sys.argv[1:]
+    if args and args[-1] == "--nointeraction":
+        args.pop()
+    try:
+        sys.stdout.buffer.write(execute(Vault(ROOT.parent.parent), args))
+        return 0
+    except (VaultError, AttributeError, OSError, ValueError, KeyError, TypeError):
+        sys.stderr.write("The managed Bitwarden operation failed. Check Hermes Bitwarden settings.\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

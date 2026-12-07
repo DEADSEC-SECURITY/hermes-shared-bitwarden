@@ -1,0 +1,10 @@
+{
+  "name": "hermes-shared-bitwarden",
+  "label": "Hermes Bitwarden",
+  "description": "Configure one shared Password Manager account for this Hermes gateway.",
+  "icon": "KeyRound",
+  "version": "0.1.0",
+  "tab": { "path": "/shared-bitwarden", "position": "after:config" },
+  "entry": "dist/index.js",
+  "api": "plugin_api.py"
+}

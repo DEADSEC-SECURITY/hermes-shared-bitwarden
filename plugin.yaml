@@ -1,0 +1,4 @@
+name: hermes-shared-bitwarden
+version: 0.1.0
+description: Enroll one Bitwarden Password Manager account for a Hermes gateway and its profiles.
+author: DEADSEC-SECURITY

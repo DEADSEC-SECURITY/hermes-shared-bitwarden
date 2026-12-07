@@ -1,0 +1,78 @@
+diff --git a/agent/vault_backends/bitwarden.py b/agent/vault_backends/bitwarden.py
+--- a/agent/vault_backends/bitwarden.py
++++ b/agent/vault_backends/bitwarden.py
+@@ -38,6 +38,12 @@
+     def __init__(self, cfg: Optional[dict] = None):
+         self.cfg = cfg or {}
+ 
++    @property
++    def managed_cli_session(self) -> bool:
++        return self.cfg.get("managed_cli_session") is True and Path(
++            str(self.cfg.get("binary_path") or "")
++        ).is_absolute()
++
+     def _bw(self) -> Path:
+         from hermes_cli.profiles_run_elsewhere import run_elsewhere_refusal
+         if (refused := run_elsewhere_refusal()) is not None:  # that backend writes the binary_path named here
+@@ -50,15 +56,29 @@
+ 
+     def _env(self, session_token: Optional[str]) -> dict[str, str]:
+         env = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
++        if self.managed_cli_session:
++            from agent.secret_sources.base import build_minimal_provider_env
++            env.update(build_minimal_provider_env(
++                os.environ, allow_env=("NODE_EXTRA_CA_CERTS",)
++            ))
+         env["NO_COLOR"] = "1"
+         if session_token:
+             env["BW_SESSION"] = session_token
+         return env
+ 
+     def is_unlocked(self) -> bool:
+-        return _unlock.is_unlocked(self.name)
++        if not self.managed_cli_session:
++            return _unlock.is_unlocked(self.name)
++        try:
++            proc = run_cli([str(self._bw()), "status", "--nointeraction"], env=self._env(None),
++                           timeout=_TIMEOUT, label="managed bw", timeout_message="managed bw timed out")
++            return proc.returncode == 0 and json.loads(proc.stdout).get("status") == "unlocked"
++        except (RuntimeError, ValueError, AttributeError):
++            return False
+ 
+     def unlock(self, master_password: str) -> None:
++        if self.managed_cli_session:
++            raise RuntimeError("Reconnect the dedicated account in Hermes Bitwarden settings.")
+         # bw refuses a piped password ("Master password is required"); its non-interactive contract is
+         # --passwordenv: the variable exists only in the child's environment, never in argv or ours.
+         generation = _unlock.begin_unlock(self.name)
+@@ -75,12 +95,15 @@
+             raise RuntimeError("Bitwarden was locked while unlocking; try again")
+ 
+     def _run(self, *args: str) -> str:
+-        token = _unlock.get_session_token(self.name)
+-        if not token:
++        managed = self.managed_cli_session
++        token = None if managed else _unlock.get_session_token(self.name)
++        if not managed and not token:
+             raise UnlockRequired(self)
+         proc = run_cli([str(self._bw()), *args, "--nointeraction"], env=self._env(token), timeout=_TIMEOUT,
+                        label="bw", timeout_message="bw timed out", stdin=subprocess.DEVNULL)
+         if proc.returncode != 0:
++            if managed:
++                raise RuntimeError("Check the dedicated account in Hermes Bitwarden settings.")
+             err = scrub_ansi(proc.stderr or "")
+             if "locked" in err.lower() or "session" in err.lower():
+                 _unlock.lock(self.name)
+diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
+--- a/tools/browser_vault_tool.py
++++ b/tools/browser_vault_tool.py
+@@ -536,6 +536,9 @@
+         return json.dumps({"success": False, "error": f"No unlockable vault backend named {backend_name!r}."})
+     if backend.is_unlocked():
+         return json.dumps({"success": True, "backend": backend.name, "already_unlocked": True})
++    if getattr(backend, "managed_cli_session", False):
++        return json.dumps({"success": False, "error_type": "managed_vault_disconnected",
++                           "error": "Reconnect the dedicated account in Hermes Bitwarden settings."})
+     if not can_prompt_here():
+         return json.dumps({"success": False, "error_type": "unlock_unavailable",
+                            "error": (f"{backend.display_name} is locked and this session cannot prompt for the "
