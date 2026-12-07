@@ -205,17 +205,8 @@ function makeSettings(React, kit, request, options = {}) {
     function submit(event) {
       event.preventDefault();
       if (!secure || busy.current) return;
-      const form = event.currentTarget;
-      const fields = new FormData(form);
-      const body = {
-        server: String(fields.get("server") || ""),
-        client_id: String(fields.get("client_id") || ""),
-        client_secret: String(fields.get("client_secret") || ""),
-        master_password: String(fields.get("master_password") || ""),
-        revision: account.revision,
-      };
-      form.elements.namedItem("client_secret").value = "";
-      form.elements.namedItem("master_password").value = "";
+      const fields = new FormData(event.currentTarget);
+      const body = { server: String(fields.get("server") || ""), revision: account.revision };
       void run("/enroll", body, "Connecting Bitwarden", "The dedicated Hermes account is connected.");
     }
 
@@ -257,7 +248,7 @@ function makeSettings(React, kit, request, options = {}) {
         pending && h("p", { role: "status", style: { margin: 0 } }, pending + "…"),
         message && h("p", { role: message.error ? "alert" : "status", style: { margin: 0 } }, message.text),
         confirm && h("div", { style: stack, "aria-label": "Disconnect confirmation" },
-          h("p", { style: { margin: 0 } }, "Disconnect this account from all Hermes profiles on this gateway? Your Bitwarden vault stays intact."),
+          h("p", { style: { margin: 0 } }, "Disconnect this account from all Hermes profiles on this gateway? You can remove its saved credentials separately in Hermes settings."),
           h("div", { style: actions },
             h(Button, { type: "button", variant: "destructive", disabled,
               onClick: () => run("/disconnect", { revision: account.revision }, "Disconnecting", "Bitwarden disconnected from this gateway.") },
@@ -269,15 +260,15 @@ function makeSettings(React, kit, request, options = {}) {
       showForm && h(Card, null, h(CardContent, { style: { ...stack, padding: 18 } },
         h("h2", { style: { fontSize: 18, fontWeight: 650, margin: 0 } }, account.configured ? "Reconnect Bitwarden" : "Connect Bitwarden"),
         h("p", { style: { margin: 0 } },
-          "Use the dedicated Hermes account’s personal API key and master password. ",
-          h("a", { href: "https://bitwarden.com/help/personal-api-key/", target: "_blank", rel: "noreferrer" }, "Find the personal API key"),
+          options.credentialsHint || "Add the dedicated Bitwarden account’s credentials in Hermes settings before connecting.",
+        ),
+        options.showCredentialKeys && h("ul", { style: { margin: 0, paddingInlineStart: 20, overflowWrap: "anywhere" } },
+          ["HERMES_SHARED_BITWARDEN_CLIENT_ID", "HERMES_SHARED_BITWARDEN_CLIENT_SECRET",
+            "HERMES_SHARED_BITWARDEN_MASTER_PASSWORD"].map((key) => h("li", { key }, h("code", null, key))),
         ),
         !secure ? h("p", { role: "alert", style: { margin: 0 } }, "Open the dashboard over HTTPS to enroll Bitwarden.") :
           h("form", { style: stack, onSubmit: submit, autoComplete: "off" },
             field("server", "Bitwarden server URL", "url", { defaultValue: account.server || "https://vault.bitwarden.com", maxLength: 2048 }),
-            field("client_id", "Personal API client ID", "text", { maxLength: 256, spellCheck: false }),
-            field("client_secret", "Personal API client secret", "password", { maxLength: 512, autoComplete: "new-password" }),
-            field("master_password", "Master password", "password", { maxLength: 1024, autoComplete: "new-password" }),
             h("div", { style: actions },
               h(Button, { type: "submit", disabled: disabled || !account.cli_available }, "Connect account"),
             ),
@@ -301,7 +292,11 @@ const Settings = makeSettings(dashboard.React, dashboard.components, (path, body
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-}, { canEnroll: () => window.isSecureContext });
+}, {
+  canEnroll: () => window.isSecureContext,
+  credentialsHint: "Add these custom keys in Hermes Keys → Custom Keys, then connect here.",
+  showCredentialKeys: true,
+});
 
 window.__HERMES_PLUGINS__.register("hermes-shared-bitwarden", Settings);
 })();

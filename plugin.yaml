@@ -1,4 +1,22 @@
 name: hermes-shared-bitwarden
-version: 0.2.0
+version: "0.3.0"
 description: Enroll one Bitwarden Password Manager account for a Hermes gateway and its profiles.
 author: DEADSEC-SECURITY
+requires_hermes: ">=0.23.6"
+provides_tools: [shared_bitwarden]
+config_schema:
+  bitwarden_client_id:
+    type: secret
+    env: HERMES_SHARED_BITWARDEN_CLIENT_ID
+    label: Bitwarden personal API client ID
+    description: The personal API client ID for the dedicated Bitwarden account.
+  bitwarden_client_secret:
+    type: secret
+    env: HERMES_SHARED_BITWARDEN_CLIENT_SECRET
+    label: Bitwarden personal API client secret
+    description: The personal API client secret for the dedicated Bitwarden account.
+  bitwarden_master_password:
+    type: secret
+    env: HERMES_SHARED_BITWARDEN_MASTER_PASSWORD
+    label: Bitwarden master password
+    description: Unlocks the dedicated account for vault operations.

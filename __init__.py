@@ -28,8 +28,7 @@ def register(ctx):
             "Find login metadata for an exact HTTPS site in the enrolled Hermes Bitwarden account, "
             "within this profile’s permitted vaults and collections. Call find before proposing a new website account "
             "or requesting a personal credential. Create generates and stores a new password "
-            "to the configured destination without showing it. Rename edits a login label. The tool never returns passwords or codes. "
-            "Use native Browser Vault for filling when the gateway supports the managed CLI integration."
+            "to the configured destination without showing it. Rename edits a login label. The tool never returns passwords or codes."
         ),
         "parameters": {
             "type": "object",

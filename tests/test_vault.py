@@ -2,7 +2,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import runpy
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -14,15 +13,15 @@ from fake_bw import (
     CLIENT_ID, CLIENT_SECRET, COLLECTION, COLLECTION_OTHER, DENIED, ITEM, KEY, MASTER_PASSWORD,
     ORG, ORG_OTHER_ITEM, PASSWORD, PERSONAL, READ_ONLY, SHARED_EDIT,
 )
-from shared_vault import Vault, VaultError, matches_origin, origin
+from shared_vault import (
+    CLIENT_ID as CLIENT_ID_KEY, CLIENT_SECRET as CLIENT_SECRET_KEY,
+    MASTER_PASSWORD as MASTER_PASSWORD_KEY, Vault, VaultError, available_profiles, hermes_credential,
+    matches_origin, origin,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 FAKE = REPO / "tests" / "fake_bw.py"
-BRIDGE = runpy.run_path(str(REPO / "bin" / "hermes-bitwarden-bw"))
-ENROLLMENT = {
-    "server": "https://vault.example.test", "client_id": CLIENT_ID,
-    "client_secret": CLIENT_SECRET, "master_password": MASTER_PASSWORD, "revision": None,
-}
+ENROLLMENT = {"server": "https://vault.example.test", "revision": None}
 
 
 PROFILES = ["default", "career", "other"]
@@ -38,10 +37,16 @@ class VaultTests(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.vault = Vault(self.root, str(FAKE))
+        self.credentials = {
+            CLIENT_ID_KEY: CLIENT_ID, CLIENT_SECRET_KEY: CLIENT_SECRET, MASTER_PASSWORD_KEY: MASTER_PASSWORD,
+        }
+        self.vault = self.profile_vault()
         environment = patch.dict(os.environ, {"UNRELATED_TEST_PROVIDER_SECRET": "should-be-filtered"})
         environment.start()
         self.addCleanup(environment.stop)
+
+    def profile_vault(self, profile="default"):
+        return Vault(self.root, str(FAKE), profile=profile, credential=self.credentials.get)
 
     def enroll(self):
         account = self.vault.enroll(**ENROLLMENT)
@@ -58,24 +63,45 @@ class VaultTests(unittest.TestCase):
                                            {**ORGANIZATION_SCOPE, **options}, PROFILES)
         return account["access"]
 
-    def test_shared_session_survives_restarts_and_failed_reconnect(self):
+    def test_hermes_credentials_reopen_connection_without_a_persisted_session(self):
         self.assertFalse(self.vault.status()["configured"])
         revision = self.enroll()
-        replacement = {**ENROLLMENT, "revision": revision, "client_secret": "bad-secret"}
+        self.credentials[CLIENT_SECRET_KEY] = "bad-secret"
         with self.assertRaisesRegex(VaultError, "refused the API sign-in"):
-            self.vault.enroll(**replacement)
-        reloaded = Vault(self.root, str(FAKE))
-        self.assertEqual(reloaded.status()["revision"], revision)
+            self.vault.enroll(**{**ENROLLMENT, "revision": revision})
+        reloaded = self.profile_vault()
+        result = reloaded.status()
+        self.assertEqual(result["revision"], revision)
+        self.assertTrue(result["ready"])
         self.assertEqual([entry.name for entry in reloaded.generations.iterdir()], [revision])
-        private_paths = [reloaded.pointer, reloaded.generations / revision / "session"]
-        for path in private_paths:
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(reloaded.pointer.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((reloaded.generations / revision / "session").exists())
         with self.assertRaisesRegex(VaultError, "connection changed"):
             reloaded.disconnect("0" * 32)
-        private_paths[1].unlink()
+        del self.credentials[MASTER_PASSWORD_KEY]
         self.assertFalse(reloaded.status()["ready"])
+        with self.assertRaisesRegex(VaultError, "Set the dedicated Bitwarden master password"):
+            reloaded.list_logins("https://site.example")
         self.assertFalse(reloaded.disconnect(revision)["configured"])
         self.assertEqual(list(reloaded.generations.iterdir()), [])
+
+    def test_secret_resolver_uses_hermes_scope(self):
+        import sys
+        from types import ModuleType
+        from unittest.mock import Mock
+
+        agent = ModuleType("agent")
+        scope = ModuleType("agent.secret_scope")
+        scope.UnscopedSecretError = type("UnscopedSecretError", (RuntimeError,), {})
+        scope.get_secret = Mock(return_value=MASTER_PASSWORD)
+        agent.secret_scope = scope
+        with patch.dict(sys.modules, {"agent": agent, "agent.secret_scope": scope}):
+            self.assertEqual(hermes_credential(MASTER_PASSWORD_KEY), MASTER_PASSWORD)
+            scope.get_secret.assert_called_once_with(MASTER_PASSWORD_KEY)
+            scope.get_secret.side_effect = scope.UnscopedSecretError("Never show this in an error")
+            with self.assertRaisesRegex(VaultError, "could not resolve") as exc:
+                hermes_credential(MASTER_PASSWORD_KEY)
+            self.assertNotIn("Never show", str(exc.exception))
 
     def test_lookup_creation_and_edit_preserve_privacy(self):
         self.enroll()
@@ -90,41 +116,23 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(renamed["name"], "Rename dedicated login")
         self.assertIsNone(renamed["organization_id"])
         self.assertNotIn(PASSWORD, json.dumps(renamed))
-        self.assertEqual(BRIDGE["execute"](self.vault, ["get", "password", PERSONAL]).strip().decode(), PASSWORD)
 
-    def test_bridge_only_lists_projected_login_metadata(self):
-        self.assertEqual(json.loads(BRIDGE["execute"](self.vault, ["status"]))["status"], "unauthenticated")
-        self.enroll()
-        self.assertEqual(json.loads(BRIDGE["execute"](self.vault, ["status"]))["status"], "unlocked")
-        items = json.loads(BRIDGE["execute"](self.vault, ["list", "items"]))
-        self.assertEqual(items[0]["id"], PERSONAL)
-        self.assertEqual(set(items[0]["login"]), {"username", "uris"})
-        with self.assertRaises(VaultError):
-            BRIDGE["execute"](self.vault, ["get", "item", ITEM])
-        with self.assertRaisesRegex(VaultError, "valid Bitwarden item ID"):
-            BRIDGE["execute"](self.vault, ["get", "password", "--session"])
-
-    def test_selected_profiles_and_collections_govern_tools_and_native_bridge(self):
+    def test_selected_profiles_and_collections_govern_tools(self):
         revision = self.enroll()
         policy = self.select_access(revision)
-        allowed = Vault(self.root, str(FAKE), profile="career")
-        unknown = Vault(self.root, str(FAKE), profile=None)
+        allowed = self.profile_vault("career")
+        unknown = self.profile_vault(None)
         assert policy["revision"]
         matching = allowed.list_logins("https://site.example")
         self.assertEqual({item["id"] for item in matching}, {ITEM, SHARED_EDIT})
         self.assertTrue(all(item["collection_ids"] == [COLLECTION] for item in matching))
-        self.assertEqual({item["id"] for item in json.loads(BRIDGE["execute"](allowed, ["list", "items"]))},
-                         {ITEM, SHARED_EDIT})
-        self.assertEqual(BRIDGE["execute"](allowed, ["get", "password", ITEM]).strip().decode(), PASSWORD)
+        self.assertNotIn(PASSWORD, json.dumps(matching))
         for vault in (self.vault, unknown):
-            self.assertEqual(json.loads(BRIDGE["execute"](vault, ["status"]))["status"], "locked")
             with self.assertRaisesRegex(VaultError, "This profile cannot"):
                 vault.list_logins("https://site.example")
             with self.assertRaisesRegex(VaultError, "This profile cannot"):
-                BRIDGE["execute"](vault, ["get", "totp", ITEM])
+                vault.rename_login(ITEM, "Unavailable")
         for item_id in (DENIED, ORG_OTHER_ITEM, PERSONAL):
-            with self.assertRaisesRegex(VaultError, "outside"):
-                BRIDGE["execute"](allowed, ["get", "password", item_id])
             with self.assertRaisesRegex(VaultError, "outside"):
                 allowed.rename_login(item_id, "Unavailable")
         with self.assertRaisesRegex(VaultError, "outside"):
@@ -136,7 +144,7 @@ class VaultTests(unittest.TestCase):
         self.assertIn(PERSONAL, {item["id"] for item in allowed.list_logins("https://site.example")})
         self.select_access(revision, collection_ids=[READ_ONLY], write_collection_id=None)
         with self.assertRaisesRegex(VaultError, "outside"):
-            BRIDGE["execute"](allowed, ["get", "totp", ITEM])
+            allowed.rename_login(ITEM, "Unavailable after revocation")
 
     def test_access_update_validation_and_account_replacement(self):
         revision = self.enroll()
@@ -146,7 +154,7 @@ class VaultTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises(VaultError):
                 self.select_access(revision, **options)
         self.select_access(revision, write_collection_id=None)
-        allowed = Vault(self.root, str(FAKE), profile="career")
+        allowed = self.profile_vault("career")
         with self.assertRaisesRegex(VaultError, "destination collection"):
             allowed.save_login("https://write.example", "New", "tester")
         new = self.vault.enroll(**{**ENROLLMENT, "revision": revision})
@@ -167,6 +175,39 @@ class VaultTests(unittest.TestCase):
         with self.assertRaisesRegex(VaultError, "This profile cannot"):
             self.vault.list_logins("https://site.example")
 
+    def test_legacy_session_is_ignored_and_cleaned_after_reconnect(self):
+        revision = self.enroll()
+        legacy = self.vault.generations / revision / "session"
+        legacy.write_text(KEY)
+        legacy.chmod(0o600)
+        master_password = self.credentials.pop(MASTER_PASSWORD_KEY)
+        self.assertFalse(self.vault.status()["ready"])
+        self.assertTrue(legacy.exists())
+        self.credentials[MASTER_PASSWORD_KEY] = master_password
+        new = self.vault.enroll(**{**ENROLLMENT, "revision": revision})
+        self.assertTrue(new["ready"])
+        self.assertFalse(legacy.exists())
+        self.assertFalse((self.vault.generations / new["revision"] / "session").exists())
+
+    def test_live_cli_identity_must_match_the_enrolled_account(self):
+        revision = self.enroll()
+        folder = self.vault.generations / revision
+        (folder / "cli" / "fake-account").write_text("unexpected-account")
+        self.assertFalse(self.vault.status()["ready"])
+        with self.assertRaisesRegex(VaultError, "differs from the configured"):
+            self.vault.list_logins("https://site.example")
+
+    def test_dashboard_profiles_exclude_stale_and_unrelated_paths(self):
+        profiles = self.root.resolve() / "profiles"
+        profiles.mkdir()
+        for name in ("career", "other", "invalid name"):
+            (profiles / name).mkdir()
+        (profiles / "alias").symlink_to(profiles / "career", target_is_directory=True)
+        self.assertEqual(
+            available_profiles(self.root.resolve(), lambda home: home.name != "other"),
+            ["default", "career"],
+        )
+
     def test_origin_normalizes_default_port_and_rejects_confusing_urls(self):
         self.assertEqual(origin("https://Site.Example:443/login"), "https://site.example")
         for url in ("http://site.example", "https://user@site.example", "https://site.example\\@wrong.test",
@@ -180,7 +221,7 @@ class VaultTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("plugin_api", REPO / "dashboard" / "plugin_api.py")
         api = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(api)
-        api.service.shared_vault = lambda: api.service.Vault(self.root, str(FAKE))
+        api.service.shared_vault = lambda: api.service.Vault(self.root, str(FAKE), credential=self.credentials.get)
         api.profile_names = lambda: PROFILES
         app = FastAPI()
         app.include_router(api.router)
@@ -188,7 +229,7 @@ class VaultTests(unittest.TestCase):
             response = client.get("/connection")
             self.assertFalse(response.json()["account"]["configured"])
             self.assertEqual(response.headers.get("cache-control"), "no-store")
-            for payload in ({**ENROLLMENT, "revision": MASTER_PASSWORD}, {**ENROLLMENT, "extra": CLIENT_SECRET}):
+            for payload in ({**ENROLLMENT, "revision": MASTER_PASSWORD}, {**ENROLLMENT, "client_secret": CLIENT_SECRET}):
                 response = client.post("/enroll", json=payload)
                 self.assertEqual(response.status_code, 400)
                 self.assertNotIn(MASTER_PASSWORD, response.text)

@@ -6,6 +6,10 @@ const Settings = makeSettings(dashboard.React, dashboard.components, (path, body
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-}, { canEnroll: () => window.isSecureContext });
+}, {
+  canEnroll: () => window.isSecureContext,
+  credentialsHint: "Add these custom keys in Hermes Keys → Custom Keys, then connect here.",
+  showCredentialKeys: true,
+});
 
 window.__HERMES_PLUGINS__.register("hermes-shared-bitwarden", Settings);

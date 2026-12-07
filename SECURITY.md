@@ -1,7 +1,7 @@
 # Security
 
-Use [GitHub private vulnerability reporting](https://github.com/DEADSEC-SECURITY/hermes-shared-bitwarden/security/advisories/new) for suspected vulnerabilities. Include reproduction steps with a test account and fake credentials. Keep vault contents, tokens, and real credentials out of reports.
+Report security bugs using [GitHub private vulnerability reporting](https://github.com/DEADSEC-SECURITY/hermes-shared-bitwarden/security/advisories/new). Include steps using a test account and synthetic values. Keep vault contents, tokens, and real credentials out of reports.
 
-Run one enrollment per gateway trust boundary. The profile and collection selections restrict plugin tools and the managed native Browser Vault adapter. Gateway administrators and code running as the Hermes service user can access the underlying session. Use Bitwarden collection permissions to control which items are shared. Keep the service user's private data directory out of unencrypted backups and protect it with host access controls and disk encryption.
+Use a dedicated Bitwarden Password Manager account with access to the intended collections. Keep Hermes credential settings and the gateway’s service user within the same trust boundary. Profile and collection choices govern the plugin’s operations. Bitwarden permissions govern access to the account and collections.
 
-Bitwarden enrollment is an administrative action. Restrict dashboard access to trusted operators, use HTTPS for remote Web access or an authenticated local tunnel, and keep request-body capture disabled on proxies and monitoring tools.
+The plugin obtains credentials through Hermes’s scoped secret API. It passes them only to the official Bitwarden Password Manager CLI in the child environment needed for the operation. The unlock key remains in memory. Protect Hermes settings and the isolated CLI state with host access controls and disk encryption. Use HTTPS for remote management.
